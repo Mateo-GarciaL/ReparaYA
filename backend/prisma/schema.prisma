@@ -1,0 +1,366 @@
+// ReparaYa Prisma Schema
+// Database: PostgreSQL
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================================
+// USER MANAGEMENT
+// ============================================================================
+
+enum UserRole {
+  CLIENT
+  CONTRACTOR
+  ADMIN
+}
+
+model User {
+  id                String   @id @default(uuid())
+  email             String   @unique
+  passwordHash      String
+  name              String
+  phone             String
+  role              UserRole @default(CLIENT)
+  profilePhotoUrl   String?
+  emailVerified     Boolean  @default(false)
+  verificationToken String?  @unique
+  blocked           Boolean  @default(false)
+  blockReason       String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  // Relations
+  contractorProfile ContractorProfile?
+  clientReservations Reservation[]    @relation("ClientReservations")
+  addresses          Address[]
+  messages           Message[]
+  clientReviews      Review[]         @relation("ClientReviews")
+  contractorReviews  Review[]         @relation("ContractorReviews")
+  services           Service[]
+
+  @@index([email])
+  @@index([role])
+  @@map("users")
+}
+
+model ContractorProfile {
+  id                   String   @id @default(uuid())
+  userId               String   @unique
+  user                 User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  about                String?
+  ratingAvg            Float?   @default(0)
+  acceptsOutside       Boolean  @default(false)
+  outsideMarkupPercent Int      @default(0) // 0, 5, 10, 15, 20
+  stripeAccountId      String?  // Stripe Connect account
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  // Relations
+  coverage Municipality[]
+
+  @@map("contractor_profiles")
+}
+
+model Municipality {
+  id        String   @id @default(uuid())
+  name      String   @unique
+  state     String   @default("Jalisco")
+  createdAt DateTime @default(now())
+
+  // Relations
+  contractors ContractorProfile[]
+  addresses   Address[]
+
+  @@map("municipalities")
+}
+
+// ============================================================================
+// SERVICES
+// ============================================================================
+
+model Category {
+  id          String    @id @default(uuid())
+  name        String    @unique
+  description String?
+  icon        String?
+  createdAt   DateTime  @default(now())
+
+  // Relations
+  services Service[]
+
+  @@map("categories")
+}
+
+model Service {
+  id                String   @id @default(uuid())
+  contractorUserId  String
+  contractor        User     @relation(fields: [contractorUserId], references: [id])
+  categoryId        String
+  category          Category @relation(fields: [categoryId], references: [id])
+  title             String
+  description       String
+  basePrice         Float    // B (base price)
+  estimatedHours    Float
+  active            Boolean  @default(true)
+  searchableText    String?  // For full-text search
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  // Relations
+  photos       ServicePhoto[]
+  schedule     ServiceSchedule[]
+  reservations Reservation[]
+  reviews      Review[]
+
+  @@index([active])
+  @@index([categoryId])
+  @@index([contractorUserId])
+  @@map("services")
+}
+
+model ServicePhoto {
+  id        String   @id @default(uuid())
+  serviceId String
+  service   Service  @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  url       String
+  order     Int      @default(0)
+  createdAt DateTime @default(now())
+
+  @@map("service_photos")
+}
+
+model ServiceSchedule {
+  id        String   @id @default(uuid())
+  serviceId String
+  service   Service  @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  dayOfWeek Int      // 0 = Sunday, 6 = Saturday
+  startTime String   // Format: "HH:MM"
+  endTime   String   // Format: "HH:MM"
+  createdAt DateTime @default(now())
+
+  @@map("service_schedules")
+}
+
+// ============================================================================
+// ADDRESSES
+// ============================================================================
+
+model Address {
+  id             String       @id @default(uuid())
+  userId         String
+  user           User         @relation(fields: [userId], references: [id])
+  municipalityId String
+  municipality   Municipality @relation(fields: [municipalityId], references: [id])
+  street         String
+  number         String
+  neighborhood   String       // Colonia
+  zipCode        String
+  latitude       Float?
+  longitude      Float?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  // Relations
+  reservations Reservation[]
+
+  @@map("addresses")
+}
+
+// ============================================================================
+// RESERVATIONS & PAYMENTS
+// ============================================================================
+
+enum ReservationStatus {
+  CREATED
+  ON_ROUTE
+  ON_SITE
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+  DISPUTED
+}
+
+model Reservation {
+  id                   String            @id @default(uuid())
+  clientUserId         String
+  client               User              @relation("ClientReservations", fields: [clientUserId], references: [id])
+  serviceId            String
+  service              Service           @relation(fields: [serviceId], references: [id])
+  addressId            String
+  address              Address           @relation(fields: [addressId], references: [id])
+  startAt              DateTime
+  notes                String?
+  status               ReservationStatus @default(CREATED)
+
+  // Pricing fields (FR-019)
+  basePrice            Float             // B
+  recargo              Float             // 0-20%
+  adjustedBasePrice    Float             // B'
+  publicPrice          Float             // P
+  anticipoAmount       Float             // 20% of P
+  liquidacionBruta     Float             // 80% of P
+  comisionPlataforma   Float             // 15% of B'
+  liquidacionNeta      Float             // liquidacionBruta - comisionPlataforma
+
+  createdAt            DateTime          @default(now())
+  updatedAt            DateTime          @updatedAt
+
+  // Relations
+  payments Payment[]
+  messages Message[]
+  review   Review?
+  dispute  Dispute?
+
+  @@index([clientUserId])
+  @@index([serviceId])
+  @@index([status])
+  @@map("reservations")
+}
+
+enum PaymentType {
+  ANTICIPO
+  LIQUIDACION
+}
+
+enum PaymentStatus {
+  PENDING
+  SUCCEEDED
+  FAILED
+  REFUNDED
+}
+
+model Payment {
+  id                     String        @id @default(uuid())
+  reservationId          String
+  reservation            Reservation   @relation(fields: [reservationId], references: [id])
+  stripePaymentIntentId  String?
+  type                   PaymentType
+  amount                 Float
+  status                 PaymentStatus @default(PENDING)
+  createdAt              DateTime      @default(now())
+  updatedAt              DateTime      @updatedAt
+
+  @@index([reservationId])
+  @@map("payments")
+}
+
+// ============================================================================
+// MESSAGING
+// ============================================================================
+
+model Message {
+  id            String      @id @default(uuid())
+  reservationId String
+  reservation   Reservation @relation(fields: [reservationId], references: [id])
+  senderUserId  String
+  sender        User        @relation(fields: [senderUserId], references: [id])
+  content       String
+  createdAt     DateTime    @default(now())
+
+  @@index([reservationId])
+  @@index([createdAt])
+  @@map("messages")
+}
+
+// ============================================================================
+// REVIEWS
+// ============================================================================
+
+enum ReviewStatus {
+  ACTIVE
+  REMOVED_BY_ADMIN
+}
+
+model Review {
+  id               String       @id @default(uuid())
+  reservationId    String       @unique
+  reservation      Reservation  @relation(fields: [reservationId], references: [id])
+  clientUserId     String
+  client           User         @relation("ClientReviews", fields: [clientUserId], references: [id])
+  contractorUserId String
+  contractor       User         @relation("ContractorReviews", fields: [contractorUserId], references: [id])
+  serviceId        String
+  service          Service      @relation(fields: [serviceId], references: [id])
+  stars            Int          // 1-5
+  comment          String?
+  status           ReviewStatus @default(ACTIVE)
+  removedReason    String?
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+
+  @@index([contractorUserId])
+  @@index([serviceId])
+  @@index([status])
+  @@map("reviews")
+}
+
+// ============================================================================
+// DISPUTES
+// ============================================================================
+
+enum DisputeStatus {
+  OPEN
+  UNDER_REVIEW
+  RESOLVED
+}
+
+enum DisputeResolution {
+  UPHOLD_CLIENT
+  UPHOLD_CONTRACTOR
+  PARTIAL_REFUND
+}
+
+model Dispute {
+  id            String             @id @default(uuid())
+  reservationId String             @unique
+  reservation   Reservation        @relation(fields: [reservationId], references: [id])
+  reason        String
+  status        DisputeStatus      @default(OPEN)
+  resolution    DisputeResolution?
+  resolutionNote String?
+  createdAt     DateTime           @default(now())
+  resolvedAt    DateTime?
+  updatedAt     DateTime           @updatedAt
+
+  @@index([status])
+  @@map("disputes")
+}
+
+// ============================================================================
+// STRIPE EVENTS (Idempotency)
+// ============================================================================
+
+model StripeEvent {
+  id        String   @id @default(uuid())
+  eventId   String   @unique
+  eventType String
+  processed Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@index([eventId])
+  @@map("stripe_events")
+}
+
+// ============================================================================
+// ADMIN AUDIT LOG
+// ============================================================================
+
+model AdminAuditLog {
+  id        String   @id @default(uuid())
+  adminId   String
+  action    String   // e.g., "BLOCK_USER", "REMOVE_REVIEW", "RESOLVE_DISPUTE"
+  targetId  String   // ID of affected resource
+  reason    String?
+  metadata  Json?
+  createdAt DateTime @default(now())
+
+  @@index([adminId])
+  @@index([action])
+  @@map("admin_audit_logs")
+}
